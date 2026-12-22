@@ -1,0 +1,6 @@
+{
+  "name": "KhalisAndaz",
+  "description": "Authentic Pakistani desi pantry goods — pure bilona desi ghee, organic Punjabi gur, raw wild forest honey, and traditional homemade panjeeri.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

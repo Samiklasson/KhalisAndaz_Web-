@@ -1,0 +1,281 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: default-deny everything unless explicitly allowed below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Hardened Global Helpers
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidOrderId(id) {
+      return id is string && id.size() == 9 && id.matches('^KA-[A-HJ-NP-Z2-9]{6}$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'samiklasson.dev@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidOrderBase(data) {
+      return (
+        data.orderNumber is string &&
+        isValidOrderId(data.orderNumber) &&
+        data.fullName is string &&
+        data.fullName.size() >= 2 &&
+        data.fullName.size() <= 80 &&
+        data.phone is string &&
+        data.phone.size() >= 10 &&
+        data.phone.size() <= 20 &&
+        data.phone.matches('^[0-9+\\-\\s()]{10,20}$') &&
+        data.city is string &&
+        data.city.size() >= 2 &&
+        data.city.size() <= 60 &&
+        data.address is string &&
+        data.address.size() >= 8 &&
+        data.address.size() <= 240 &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 240)) &&
+        data.paymentMethod is string &&
+        data.paymentMethod in ['Cash on Delivery', 'Meezan Bank Transfer', 'JazzCash'] &&
+        (!('paymentReference' in data) || (
+          data.paymentReference is string &&
+          data.paymentReference.size() <= 64 &&
+          data.paymentReference.matches('^$|^[A-Za-z0-9\\-_\\s]{4,64}$')
+        )) &&
+        (!('paymentSenderName' in data) || (
+          data.paymentSenderName is string &&
+          data.paymentSenderName.size() >= 2 &&
+          data.paymentSenderName.size() <= 80
+        )) &&
+        (!('paymentSenderNumber' in data) || (
+          data.paymentSenderNumber is string &&
+          data.paymentSenderNumber.size() <= 24
+        )) &&
+        data.paymentVerified is bool &&
+        (!('paymentVerifiedBy' in data) || (
+          data.paymentVerifiedBy is string &&
+          data.paymentVerifiedBy.size() <= 120
+        )) &&
+        (!('paymentVerifiedAt' in data) || (data.paymentVerifiedAt is timestamp)) &&
+        data.status is string &&
+        data.status in ['pending', 'confirmed', 'shipped', 'delivered', 'cancelled'] &&
+        (!('adminNote' in data) || (data.adminNote is string && data.adminNote.size() <= 240)) &&
+        data.itemCount is int &&
+        data.itemCount >= 1 &&
+        data.itemCount <= 20 &&
+        data.itemsSummary is string &&
+        data.itemsSummary.size() >= 3 &&
+        data.itemsSummary.size() <= 500 &&
+        data.subtotalPkr is int &&
+        data.subtotalPkr >= 320 &&
+        data.subtotalPkr <= 500000 &&
+        data.deliveryFeePkr is int &&
+        data.deliveryFeePkr == (data.subtotalPkr >= 5000 ? 0 : 250) &&
+        data.totalPkr is int &&
+        data.totalPkr == data.subtotalPkr + data.deliveryFeePkr &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp
+      );
+    }
+
+    function hasRequiredTransferProof(data) {
+      return (
+        data.paymentMethod == 'Cash on Delivery' ||
+        (
+          'paymentReference' in data &&
+          data.paymentReference is string &&
+          data.paymentReference.size() >= 4 &&
+          data.paymentReference.matches('^[A-Za-z0-9\\-_\\s]{4,64}$') &&
+          'paymentSenderName' in data &&
+          data.paymentSenderName is string &&
+          data.paymentSenderName.size() >= 2 &&
+          data.paymentSenderName.size() <= 80
+        )
+      );
+    }
+
+    function isValidOrderCreate(orderId, data) {
+      return (
+        isValidOrderId(orderId) &&
+        data.keys().hasAll([
+          'orderNumber', 'fullName', 'phone', 'city', 'address',
+          'paymentMethod', 'paymentVerified', 'status',
+          'itemCount', 'itemsSummary', 'subtotalPkr', 'deliveryFeePkr',
+          'totalPkr', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'orderNumber', 'fullName', 'phone', 'city', 'address', 'notes',
+          'paymentMethod', 'paymentReference', 'paymentSenderName', 'paymentSenderNumber',
+          'paymentVerified', 'status',
+          'itemCount', 'itemsSummary', 'subtotalPkr', 'deliveryFeePkr',
+          'totalPkr', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidOrderBase(data) &&
+        hasRequiredTransferProof(data) &&
+        data.orderNumber == orderId &&
+        data.status == 'pending' &&
+        data.paymentVerified == false &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time
+      );
+    }
+
+    function isValidOrderUpdate(data) {
+      return (
+        isValidOrderBase(data) &&
+        data.updatedAt == request.time &&
+        (!('paymentVerifiedBy' in data) || (('paymentVerifiedBy' in existing()) && data.paymentVerifiedBy == existing().paymentVerifiedBy) || data.paymentVerifiedBy == request.auth.token.email) &&
+        (!('paymentVerifiedAt' in data) || (('paymentVerifiedAt' in existing()) && data.paymentVerifiedAt == existing().paymentVerifiedAt) || data.paymentVerifiedAt == request.time)
+      );
+    }
+
+    function immutableOrderFieldsUnchanged() {
+      return (
+        incoming().orderNumber == existing().orderNumber &&
+        incoming().fullName == existing().fullName &&
+        incoming().phone == existing().phone &&
+        incoming().city == existing().city &&
+        incoming().address == existing().address &&
+        incoming().paymentMethod == existing().paymentMethod &&
+        incoming().itemCount == existing().itemCount &&
+        incoming().itemsSummary == existing().itemsSummary &&
+        incoming().subtotalPkr == existing().subtotalPkr &&
+        incoming().deliveryFeePkr == existing().deliveryFeePkr &&
+        incoming().totalPkr == existing().totalPkr &&
+        incoming().createdAt == existing().createdAt &&
+        (('notes' in existing()) == ('notes' in incoming()) && (!('notes' in existing()) || incoming().notes == existing().notes)) &&
+        (('paymentReference' in existing()) == ('paymentReference' in incoming()) && (!('paymentReference' in existing()) || incoming().paymentReference == existing().paymentReference)) &&
+        (('paymentSenderName' in existing()) == ('paymentSenderName' in incoming()) && (!('paymentSenderName' in existing()) || incoming().paymentSenderName == existing().paymentSenderName)) &&
+        (('paymentSenderNumber' in existing()) == ('paymentSenderNumber' in incoming()) && (!('paymentSenderNumber' in existing()) || incoming().paymentSenderNumber == existing().paymentSenderNumber))
+      );
+    }
+
+    function isCanonicalVariantPrice(productId, variantId, unitPricePkr) {
+      return (
+        (productId == 'desi-ghee' && variantId == 'ghee-500g' && unitPricePkr == 1850) ||
+        (productId == 'desi-ghee' && variantId == 'ghee-1kg' && unitPricePkr == 3700) ||
+        (productId == 'desi-ghee' && variantId == 'ghee-2kg' && unitPricePkr == 7400) ||
+        (productId == 'organic-gur' && variantId == 'gur-500g' && unitPricePkr == 320) ||
+        (productId == 'organic-gur' && variantId == 'gur-1kg' && unitPricePkr == 640) ||
+        (productId == 'organic-gur' && variantId == 'gur-2kg' && unitPricePkr == 1280) ||
+        (productId == 'pure-honey' && variantId == 'honey-350g' && unitPricePkr == 1720) ||
+        (productId == 'pure-honey' && variantId == 'honey-500g' && unitPricePkr == 2360) ||
+        (productId == 'pure-honey' && variantId == 'honey-1kg' && unitPricePkr == 4480) ||
+        (productId == 'traditional-panjeeri' && variantId == 'panjeeri-500g' && unitPricePkr == 2310) ||
+        (productId == 'traditional-panjeeri' && variantId == 'panjeeri-1kg' && unitPricePkr == 4620) ||
+        (productId == 'traditional-panjeeri' && variantId == 'panjeeri-2kg' && unitPricePkr == 9240)
+      );
+    }
+
+    function isValidOrderItem(itemId, data) {
+      return (
+        data.keys().hasAll([
+          'productId', 'variantId', 'name', 'variantLabel',
+          'unitPricePkr', 'quantity', 'lineTotalPkr'
+        ]) &&
+        data.keys().hasOnly([
+          'productId', 'variantId', 'name', 'variantLabel',
+          'unitPricePkr', 'quantity', 'lineTotalPkr'
+        ]) &&
+        data.productId is string &&
+        data.productId in ['desi-ghee', 'organic-gur', 'pure-honey', 'traditional-panjeeri'] &&
+        data.variantId is string &&
+        data.variantId.size() >= 3 &&
+        data.variantId.size() <= 40 &&
+        data.variantId.matches('^[a-z0-9\\-]+$') &&
+        itemId == data.variantId &&
+        data.name is string &&
+        data.name.size() >= 2 &&
+        data.name.size() <= 80 &&
+        data.variantLabel is string &&
+        data.variantLabel.size() >= 2 &&
+        data.variantLabel.size() <= 80 &&
+        data.unitPricePkr is int &&
+        isCanonicalVariantPrice(data.productId, data.variantId, data.unitPricePkr) &&
+        data.quantity is int &&
+        data.quantity >= 1 &&
+        data.quantity <= 25 &&
+        data.lineTotalPkr is int &&
+        data.lineTotalPkr == data.unitPricePkr * data.quantity
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // /admins/{uid} - Trusted admin membership registry (managed server/console only)
+    // -------------------------------------------------------------------------
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isVerifiedUser() && (request.auth.uid == uid || isAdmin());
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // /orders/{orderId} - Customer orders (PII isolated strictly to verified admins)
+    // -------------------------------------------------------------------------
+    match /orders/{orderId} {
+      allow get: if isValidOrderId(orderId) && isAdmin();
+      allow list: if isAdmin();
+
+      // Public storefront checkout with strict validation blueprint, transfer proof & anti-tamper math
+      allow create: if isValidOrderCreate(orderId, incoming());
+
+      // Admin-only status & payment verification updates with strict allowlist & audit trail
+      allow update: if (
+        isValidOrderUpdate(incoming()) &&
+        isValidOrderId(orderId) &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'paymentVerified', 'paymentVerifiedBy', 'paymentVerifiedAt',
+          'adminNote', 'updatedAt'
+        ]) &&
+        immutableOrderFieldsUnchanged()
+      );
+
+      // Preserve audit history: orders are marked cancelled, never deleted
+      allow delete: if false;
+
+      // -----------------------------------------------------------------------
+      // /orders/{orderId}/items/{itemId} - Atomic immutable line items
+      // -----------------------------------------------------------------------
+      match /items/{itemId} {
+        allow get: if isValidOrderId(orderId) && isValidId(itemId) && isAdmin();
+        allow list: if isAdmin();
+
+        // Only allow attaching canonical-priced items atomically with a new parent order
+        allow create: if (
+          isValidOrderId(orderId) &&
+          isValidId(itemId) &&
+          isValidOrderItem(itemId, incoming()) &&
+          !exists(/databases/$(database)/documents/orders/$(orderId)) &&
+          existsAfter(/databases/$(database)/documents/orders/$(orderId))
+        );
+
+        allow update, delete: if false;
+      }
+    }
+  }
+}
